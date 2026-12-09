@@ -324,6 +324,16 @@ def metric_html(label, value, sub=""):
     )
 
 
+def make_logit():
+    """L2-penalised logistic regression with C = 0.1, on any scikit-learn version.
+    scikit-learn 1.10 removed `penalty=` (L2 is the default) and renamed C to
+    alpha = 1/C; older versions do not know `alpha`. Same model either way."""
+    common = dict(solver="lbfgs", max_iter=1000, class_weight="balanced", random_state=42)
+    try:
+        return LogisticRegression(alpha=1 / 0.1, **common)      # scikit-learn >= 1.10
+    except TypeError:
+        return LogisticRegression(C=0.1, **common)              # scikit-learn < 1.10
+
 def calibrate_ols_fitted(y_fit_full, actual_window, start_pos, vol_scale):
     """
     Rebase a slice of full-sample OLS fitted daily returns so the resulting
@@ -672,10 +682,7 @@ with st.spinner("Fitting OLS + Logistic on full sample …"):
 
     sc_full   = StandardScaler()
     X_sc_full = sc_full.fit_transform(X_raw)
-    log_full  = LogisticRegression(
-        C=0.1, penalty="l2", solver="lbfgs",
-        max_iter=1000, class_weight="balanced", random_state=42,
-    )
+    log_full  = make_logit()
     log_full.fit(X_sc_full, y_dir)
     y_fit_log_full = log_full.predict(X_sc_full)
 
