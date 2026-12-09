@@ -1,7 +1,7 @@
-streamlit
+streamlit==1.68.0
 pandas
 numpy
 matplotlib
 yfinance
 statsmodels
-scikit-learn
+scikit-learn==1.10.0
