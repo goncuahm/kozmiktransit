@@ -20,7 +20,7 @@ Changes vs v1:
      left out, so the coefficients stay finite and readable when slow planets
      are Sign Planets (before: constant ≈ -1e10, sign coefficients ≈ ±4e9)
  11. Chart scaling matched on 21-day moves (not daily), soft cap on every line,
-     fitted history restarting on the actual price every 21 trading days,
+     continuous fitted history anchored to the actual price at both ends,
      and a ±1 typical-move band
  12. Optional technicals: EWMA(10) and EWMA(20) distance of the previous close,
      with their coefficients and a joint F-test from the same fit (no backtest)
@@ -664,13 +664,6 @@ with st.sidebar:
             help=("No OLS line may drift further than this many typical moves "
                   "(market volatility × √days) from its start. 0 = no cap."),
         )
-        reanchor_days = st.slider(
-            "Fitted line restarts every N days", min_value=0, max_value=63, value=21, step=1,
-            help=("The fitted history restarts on the actual price every N trading days, "
-                  "showing what the model would have drawn from each date. "
-                  "0 = one continuous line pinned to both ends (old style)."),
-        )
-
     st.markdown("<hr class='gold'/>", unsafe_allow_html=True)
     run_btn = st.button("⚡ Run Analysis")
 
@@ -783,7 +776,6 @@ y_ret     = price_df["log_return"].values
 y_dir     = price_df["direction"].values
 close_all = price_df["Close"].values
 
-_close_u, _y_u = close_all.copy(), y_ret.copy()   # untrimmed, for chained checks
 _ewm = {}
 # Technicals: EWMAs of the close. The feature for day t's return uses the close
 # and the EWMA of day t-1 (known before the return happens).
@@ -881,45 +873,6 @@ with st.spinner("Fitting OLS + Logistic on full sample …"):
     log_full  = make_logit()
     log_full.fit(X_sc_full, y_dir)
     y_fit_log_full = log_full.predict(X_sc_full)
-
-# ── Chained predictions (lag / EWMA features) ─────────────────────────────────
-# With price-based features, a one-step prediction for day t uses the ACTUAL
-# close of day t-1. Summed over a month that leaks the month's own price moves
-# For the multi-day fitted chart pieces the model is therefore run forward from the
-# actual state at the start of each piece, feeding its own predictions back in —
-# exactly how the forecast is made.
-_names_all = col_names_ols[1:]
-_all_idx   = list(range(len(_names_all)))
-
-
-def chained_preds(model, idx, t0, length):
-    rows = X_raw[t0:t0 + length][:, idx].copy()
-    nv   = [_names_all[i] for i in idx]
-    j_lag = nv.index("lag_return") if "lag_return" in nv else None
-    j_ew  = {n: nv.index(f"ewma{n}_gap") for n in EWMA_SPANS if f"ewma{n}_gap" in nv}
-    if j_lag is None and not j_ew:
-        return model.predict(rows)
-    lag, price = float(_y_u[t0]), float(_close_u[t0])        # state before trimmed row t0
-    ew = {n: float(_ewm[n][t0]) for n in j_ew}
-    out = np.empty(len(rows))
-    for k in range(len(rows)):
-        if j_lag is not None:
-            rows[k, j_lag] = lag
-        for n, j in j_ew.items():
-            rows[k, j] = np.log(price / ew[n])
-        pr = float(model.predict(rows[k:k + 1])[0]); out[k] = pr
-        lag = pr; price *= np.exp(pr)
-        ew = {n: (2.0 / (n + 1)) * price + (1 - 2.0 / (n + 1)) * ew[n] for n in ew}
-    return out
-
-
-def chained_window_steps(model, first_row, n_steps, reanchor):
-    """Per-day model predictions for a chart window, restarted from the actual
-    state at the start of every fitted piece (one chain if reanchor = 0)."""
-    piece = reanchor if reanchor and reanchor > 0 else n_steps
-    return np.concatenate([chained_preds(model, _all_idx, first_row + s0, min(piece, n_steps - s0))
-                           for s0 in range(0, n_steps, piece)])
-
 
 # ── Full-history cumulative paths (rebased to first close) ────────────────────
 # Used unchanged in Plots 2, 3, 4 — only Plot 1 uses a rebased sub-window.
@@ -1163,22 +1116,22 @@ window_start_pos = int(np.where(mask_ly)[0][0])
 n_ly             = len(actual_ly)
 
 # OLS fitted: model swings around its own average × the shared scale, drawn in
-# pieces that restart on the actual price every `reanchor_days` trading days.
-ols_steps_ly = (chained_window_steps(ols_full, window_start_pos + 1, n_ly - 1, reanchor_days)
+# one continuous line, anchored to the actual price at the start and the end.
+ols_steps_ly = (y_fit_ols_full[window_start_pos + 1:window_start_pos + n_ly]
                 - ols_sc["base"]) * ols_vol_scale
-ols_fit_ly   = fitted_pieces(ols_steps_ly, actual_ly, reanchor_days, max_move_sigma, sigma_daily)
+ols_fit_ly   = fitted_pieces(ols_steps_ly, actual_ly, 0, max_move_sigma, sigma_daily)
 
-# Logistic: signed |actual return| steps (in-sample), same restarts
+# Logistic: signed |actual return| steps (in-sample), one continuous line
 log_steps_ly = (y_fit_log_full[window_start_pos:] * np.abs(y_ret[window_start_pos:]))[1:]
 log_steps_ly = log_steps_ly - log_steps_ly.mean()
-log_fit_ly   = fitted_pieces(log_steps_ly, actual_ly, reanchor_days, 0, sigma_daily)
+log_fit_ly   = fitted_pieces(log_steps_ly, actual_ly, 0, 0, sigma_daily)
 
 fore_dates_3m = fut_dates[:TRADING_MONTH]
 fore_ols_3m   = fore_ols_cum_scaled[:TRADING_MONTH]   # same scale as the fitted line above
 fore_log_3m   = fore_log_price[:TRADING_MONTH]
 band_3m       = list(range_band(last_actual, len(fore_dates_3m), sigma_daily)) if len(fore_dates_3m) else []
 
-restart_txt = (f"restarts every {reanchor_days}d" if reanchor_days > 0 else "anchored to start & end")
+restart_txt = "anchored to start & end"
 
 fig1, ax = plt.subplots(figsize=(18, 6), facecolor=BG)
 ax.set_facecolor("#0D0D28")
@@ -1270,9 +1223,9 @@ actual_6m     = close_all[mask_6m]
 
 # Same construction as Chart 1's fitted line, on this 6-month window.
 window_start_pos_6m = int(np.where(mask_6m)[0][0])
-ols_steps_6m        = (chained_window_steps(ols_full, window_start_pos_6m + 1, len(actual_6m) - 1,
-                                             reanchor_days) - ols_sc["base"]) * ols_vol_scale
-ols_fit_6m          = fitted_pieces(ols_steps_6m, actual_6m, reanchor_days, max_move_sigma, sigma_daily)
+ols_steps_6m        = (y_fit_ols_full[window_start_pos_6m + 1:window_start_pos_6m + len(actual_6m)]
+                       - ols_sc["base"]) * ols_vol_scale
+ols_fit_6m          = fitted_pieces(ols_steps_6m, actual_6m, 0, max_move_sigma, sigma_daily)
 
 peak_idx, trough_idx = [], []
 if len(fore_ols_90) >= 7:
