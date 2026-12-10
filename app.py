@@ -21,9 +21,9 @@ Changes vs v1:
      are Sign Planets (before: constant ≈ -1e10, sign coefficients ≈ ±4e9)
  11. Chart scaling matched on 21-day moves (not daily), soft cap on every line,
      fitted history restarting on the actual price every 21 trading days,
-     ±1 typical-move band, and an honest hold-out direction score
+     and a ±1 typical-move band
  12. Optional technicals: EWMA(10) and EWMA(20) distance of the previous close,
-     with a side-by-side test (astro only / technicals only / astro + technicals)
+     with their coefficients and a joint F-test from the same fit (no backtest)
 """
 
 import warnings
@@ -397,6 +397,7 @@ class SafeOLS:
         const = float(res.params[0])
         for idx in groups.values():                         # re-centre each planet
             m = coef[idx].mean(); coef[idx] -= m; const += m
+        self.used_names   = [names[i] for i in cols]       # columns in self.res (after const)
         self.params       = np.concatenate([[const], coef])
         self.pvalues      = np.concatenate([[float(res.pvalues[0])], pval])
         self.fittedvalues = self.predict(X_raw)
@@ -504,19 +505,6 @@ def ylim_around_actual(actual, extra, anchor):
     lo = max(lo, a_lo - 0.75 * span); hi = min(hi, a_hi + 0.75 * span)
     pad = (hi - lo) * 0.12
     return lo - pad, hi + pad
-
-
-def holdout_direction(pred_test, y_test, base, h):
-    """Model fitted on the first 85 % predicts the last 15 % (unseen). In blocks of
-    h days: did its swing (sum of predictions above/below its training average) have
-    the same sign as the market's swing (return above/below the hold-out average)?"""
-    pred_test = np.asarray(pred_test, float); y_test = np.asarray(y_test, float)
-    mu = y_test.mean(); hits = []
-    for s0 in range(0, len(y_test) - h + 1, h):
-        m = (pred_test[s0:s0 + h] - base).sum(); a = (y_test[s0:s0 + h] - mu).sum()
-        if abs(m) > 1e-12 and abs(a) > 1e-12:
-            hits.append(np.sign(m) == np.sign(a))
-    return (float(np.mean(hits)) if hits else float("nan")), len(hits)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -635,10 +623,10 @@ with st.sidebar:
             "Adds two technical features: how far the PREVIOUS close is above or below "
             f"its {EWMA_SPANS[0]}-day and {EWMA_SPANS[1]}-day exponentially weighted moving "
             "average, as log(close / EWMA). Only information available before each "
-            "day's return is used (no look-ahead). A 'Do technicals help?' table then "
-            "compares astro only, technicals only and astro + technicals on the same "
-            "hold-out data. The forecast is chained day by day, with the EWMAs updated "
-            "from the predicted path."
+            "day's return is used (no look-ahead). A 'Technicals in the Model' box shows "
+            "their coefficients, p-values and a joint F-test from the same fit. Untick and "
+            "rerun to compare the R² and charts without them. The forecast is chained day "
+            "by day, with the EWMAs updated from the predicted path."
         ),
     )
 
@@ -887,12 +875,6 @@ with st.spinner("Fitting OLS + Logistic on full sample …"):
     ols_full       = SafeOLS(y_ret, X_raw, col_names_ols[1:])     # no dummy trap
     y_fit_ols_full = np.asarray(ols_full.fittedvalues)
 
-    # Hold-out check: fit on the first 85 %, predict the unseen last 15 %
-    _n_tr      = int(len(y_ret) * 0.85)
-    _ols_tr    = SafeOLS(y_ret[:_n_tr], X_raw[:_n_tr], col_names_ols[1:])
-    _pred_te   = _ols_tr.predict(X_raw[_n_tr:])
-    _dir_block = reanchor_days if reanchor_days > 0 else scale_horizon
-    ols_ho_r   = float(np.corrcoef(_pred_te, y_ret[_n_tr:])[0, 1]) if np.std(_pred_te) > 0 else float("nan")
 
     sc_full   = StandardScaler()
     X_sc_full = sc_full.fit_transform(X_raw)
@@ -903,10 +885,9 @@ with st.spinner("Fitting OLS + Logistic on full sample …"):
 # ── Chained predictions (lag / EWMA features) ─────────────────────────────────
 # With price-based features, a one-step prediction for day t uses the ACTUAL
 # close of day t-1. Summed over a month that leaks the month's own price moves
-# into the "prediction" (technicals-only scored 92 % monthly swings on pure noise).
-# For anything multi-day (hold-out swings, fitted chart pieces) the model is
-# therefore run forward from the actual state at the start of each block, feeding
-# its own predictions back in — exactly how the forecast is made.
+# For the multi-day fitted chart pieces the model is therefore run forward from the
+# actual state at the start of each piece, feeding its own predictions back in —
+# exactly how the forecast is made.
 _names_all = col_names_ols[1:]
 _all_idx   = list(range(len(_names_all)))
 
@@ -932,17 +913,6 @@ def chained_preds(model, idx, t0, length):
     return out
 
 
-def holdout_blocks(model, idx, base, blk):
-    """Hold-out swing share with blocks predicted from their start (chained)."""
-    y_te = y_ret[_n_tr:]; mu = y_te.mean(); hits = []
-    for s0 in range(0, len(y_te) - blk + 1, blk):
-        m = (chained_preds(model, idx, _n_tr + s0, blk) - base).sum()
-        a = (y_te[s0:s0 + blk] - mu).sum()
-        if abs(m) > 1e-12 and abs(a) > 1e-12:
-            hits.append(np.sign(m) == np.sign(a))
-    return (float(np.mean(hits)) if hits else float("nan")), len(hits)
-
-
 def chained_window_steps(model, first_row, n_steps, reanchor):
     """Per-day model predictions for a chart window, restarted from the actual
     state at the start of every fitted piece (one chain if reanchor = 0)."""
@@ -950,9 +920,6 @@ def chained_window_steps(model, first_row, n_steps, reanchor):
     return np.concatenate([chained_preds(model, _all_idx, first_row + s0, min(piece, n_steps - s0))
                            for s0 in range(0, n_steps, piece)])
 
-
-ols_ho_dir, ols_ho_n = holdout_blocks(_ols_tr, _all_idx, float(_ols_tr.fittedvalues.mean()),
-                                      max(_dir_block, 1))
 
 # ── Full-history cumulative paths (rebased to first close) ────────────────────
 # Used unchanged in Plots 2, 3, 4 — only Plot 1 uses a rebased sub-window.
@@ -1085,9 +1052,7 @@ st.markdown("<h2>📊 Model Summary</h2>", unsafe_allow_html=True)
 chg_pct = (fore_ols_cum[-1] / last_actual - 1) * 100
 c1, c2, c3, c4, c5, c6 = st.columns(6)
 c1.markdown(metric_html("Last Price",        f"{last_actual:,.4f}",     f"{ticker} · {dates_all[-1].date()}"),    unsafe_allow_html=True)
-c2.markdown(metric_html("OLS In-Sample R²",  f"{ols_is_r2:.4f}",
-                        f"Hold-out r {ols_ho_r:+.3f} · {_dir_block}d swings right {ols_ho_dir:.0%} ({ols_ho_n})"),
-            unsafe_allow_html=True)
+c2.markdown(metric_html("OLS In-Sample R²",  f"{ols_is_r2:.4f}",        "Full sample fit"),                       unsafe_allow_html=True)
 c3.markdown(metric_html("Logit Accuracy",    f"{log_is_acc:.4f}",       f"BalAcc {log_is_bacc:.4f}"),             unsafe_allow_html=True)
 c4.markdown(metric_html("OLS Forecast End",  f"{fore_ols_cum[-1]:,.4f}", f"{chg_pct:+.2f}% vs last"),            unsafe_allow_html=True)
 c5.markdown(metric_html("Up Days (Logit)",   f"{n_up}",                  f"{n_up/n_fut*100:.1f}% of {n_fut}d"),  unsafe_allow_html=True)
@@ -1095,97 +1060,43 @@ c6.markdown(metric_html("Down Days (Logit)", f"{n_down}",                f"{n_do
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  DO TECHNICALS HELP?  (only when the EWMA option is on)
-#  Same data, same 85 % / 15 % split, three feature sets side by side.
+#  TECHNICALS — results from the same full-sample fit (no extra models, no backtest)
 # ══════════════════════════════════════════════════════════════════════════════
 if include_ewma:
-    from scipy import stats as _stats
     st.markdown("---")
-    st.markdown("<h2>🧪 Do Technicals Help?</h2>", unsafe_allow_html=True)
-
-    _names    = _names_all
-    _tech_idx = [_names.index(f"ewma{n}_gap") for n in EWMA_SPANS]
-    _lag_idx  = [_names.index("lag_return")] if include_lag else []
-    _astro    = list(range(len(feature_cols)))
-    _variants = [("Astro only",          _astro + _lag_idx),
-                 ("Technicals only",     _tech_idx + _lag_idx),
-                 ("Astro + technicals",  list(range(len(_names))))]
-    _y_te, _d_te = y_ret[_n_tr:], y_dir[_n_tr:]
-    _blk = max(_dir_block, 1)
-
-    with st.spinner("Comparing astro / technicals / both on the same hold-out data …"):
-        _rows, _fits = [], {}
-        for _lab, _idx in _variants:
-            _Xv = X_raw[:, _idx]; _nv = [_names[i] for i in _idx]
-            _full = SafeOLS(y_ret, _Xv, _nv)
-            _tr   = SafeOLS(y_ret[:_n_tr], _Xv[:_n_tr], _nv)
-            _pr   = _tr.predict(_Xv[_n_tr:])
-            _r2in = r2_score(y_ret, _full.fittedvalues)
-            _k    = float(_full.res.df_model)
-            _n    = len(y_ret)
-            _adj  = 1 - (1 - _r2in) * (_n - 1) / max(_n - _k - 1, 1)
-            _hor  = float(np.corrcoef(_pr, _y_te)[0, 1]) if np.std(_pr) > 0 else float("nan")
-            _hdir, _hn = holdout_blocks(_tr, _idx, float(_tr.fittedvalues.mean()), _blk)
-            _sc = StandardScaler().fit(_Xv[:_n_tr])
-            _lg = make_logit().fit(_sc.transform(_Xv[:_n_tr]), y_dir[:_n_tr])
-            _lb = balanced_accuracy_score(_d_te, _lg.predict(_sc.transform(_Xv[_n_tr:])))
-            _fits[_lab] = _full
-            _rows.append({
-                "Model":                   _lab,
-                "Features":                len(_idx),
-                "In-sample R²":            _r2in,
-                "Adj. R²":                 _adj,
-                "Hold-out R²":             r2_score(_y_te, _pr),
-                "Hold-out r":              _hor,
-                f"Hold-out {_blk}d swings": _hdir,
-                "Logit hold-out BalAcc":   _lb,
-            })
-        _cmp = pd.DataFrame(_rows)
-
-        # Joint F-test: do the two EWMA terms add anything to the astro model (in-sample)?
-        _u, _r = _fits["Astro + technicals"].res, _fits["Astro only"].res
-        _q     = len(EWMA_SPANS)
-        _F     = ((_r.ssr - _u.ssr) / _q) / (_u.ssr / _u.df_resid)
-        _pF    = float(_stats.f.sf(_F, _q, _u.df_resid))
-
-    st.dataframe(
-        _cmp.style.format({
-            "In-sample R²": "{:.4f}", "Adj. R²": "{:+.4f}", "Hold-out R²": "{:+.4f}",
-            "Hold-out r": "{:+.4f}", f"Hold-out {_blk}d swings": "{:.0%}",
-            "Logit hold-out BalAcc": "{:.3f}",
-        }),
-        width="stretch", hide_index=True,
-    )
-    _n_te   = len(_y_te)
-    _r_band = 2 / np.sqrt(_n_te)
-    _sw_band = 1 / np.sqrt(max(_hn, 1))
-    _d_r    = _rows[2]["Hold-out r"] - _rows[0]["Hold-out r"]
-    _d_ba   = _rows[2]["Logit hold-out BalAcc"] - _rows[0]["Logit hold-out BalAcc"]
-    _tech_r = _rows[1]["Hold-out r"]
-    if _tech_r > _r_band and _d_r > 0:
-        _verdict = (f"✅ Technicals add real hold-out skill: on their own they reach r = {_tech_r:+.3f} "
-                    f"(noise ±{_r_band:.3f}), and adding them to astro raises hold-out r by {_d_r:+.3f}.")
-    elif _d_r > 0 and _d_ba >= 0:
-        _verdict = "➖ Technicals improve the hold-out fit a little, but not beyond noise."
-    elif _d_r < 0 and _d_ba < 0:
-        _verdict = "❌ Adding technicals makes the hold-out fit worse."
-    else:
-        _verdict = "➖ No real difference on the hold-out data."
+    st.markdown("<h2>🧪 Technicals in the Model</h2>", unsafe_allow_html=True)
+    _res  = ols_full.res                      # statsmodels result behind SafeOLS
+    _rnames = list(_res.model.exog_names)     # const + the columns actually fitted
+    _used = [i for i, c in enumerate(ols_full.used_names) if c.startswith("ewma")]
+    _R = np.zeros((len(_used), len(_res.params)))
+    for r_i, j in enumerate(_used):
+        _R[r_i, j + 1] = 1.0                  # +1: column 0 is the constant
+    _ft = _res.f_test(_R)
+    _F, _pF = float(np.squeeze(_ft.fvalue)), float(np.squeeze(_ft.pvalue))
+    _tech_rows = []
+    for n in EWMA_SPANS:
+        j = col_names_ols.index(f"ewma{n}_gap")
+        b_ = float(ols_full.params[j]); p_ = float(ols_full.pvalues[j])
+        _tech_rows.append({
+            "Feature":    f"EWMA({n}) gap = log(prev close / EWMA{n})",
+            "OLS Coef":   b_,
+            "p-value":    p_,
+            "Reading":    ("Momentum" if b_ > 0 else "Mean reversion") + (" (significant)" if p_ < 0.05 else " (not significant)"),
+            "Now":        float(np.log(close_all[-1] / ewma_last[n])),
+        })
+    st.dataframe(pd.DataFrame(_tech_rows).style.format(
+        {"OLS Coef": "{:+.5f}", "p-value": "{:.4f}", "Now": "{:+.4f}"}),
+        width="stretch", hide_index=True)
+    _sig = _pF < 0.05
     st.markdown(
-        f"<div class='forecast-box'><b>{_verdict}</b><br>"
-        f"<span class='metric-sub'>Hold-out r: astro + technicals {_rows[2]['Hold-out r']:+.4f} vs "
-        f"astro only {_rows[0]['Hold-out r']:+.4f} (difference {_d_r:+.4f}); technicals alone "
-        f"{_tech_r:+.4f}. A single r within ±{_r_band:.3f} is noise for {_n_te} hold-out days. "
-        f"Logit balanced accuracy change "
-        f"{_d_ba:+.3f}. Joint F-test of the two EWMA terms in the full-sample OLS: "
-        f"F = {_F:.2f}, p = {_pF:.4f} (in-sample).</span></div>",
+        f"<div class='forecast-box'><b>{'✅ The two EWMA terms are jointly significant' if _sig else '➖ The two EWMA terms are not jointly significant'}</b>"
+        f"<br><span class='metric-sub'>Joint F-test in the full-sample OLS: F = {_F:.2f}, p = {_pF:.4f}. "
+        f"In-sample R² with technicals: {ols_is_r2:.4f}. 'Now' = today's distance of the close from each "
+        f"EWMA, which the forecast starts from.</span></div>",
         unsafe_allow_html=True,
     )
-    st.caption("How to read: in-sample R² always rises when features are added, so judge by the "
-               "hold-out columns (model fitted on the first 85 %, tested on the unseen last 15 %). "
-               f"Hold-out R² is usually ≤ 0 for daily returns; hold-out r and the {_blk}-day swing "
-               f"share (50 % = coin toss, ±{100*_sw_band:.0f} pts is noise) are the fairer measures. "
-               "Every chart and table below uses the model with the boxes you ticked.")
+    st.caption("All numbers come from the one model you ticked (fitted on all data). They show whether the "
+               "EWMA terms are significant in-sample; they are not an out-of-sample test.")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1328,7 +1239,6 @@ ax.set_ylabel("Price Level", color=WHITE, fontsize=10)
 ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: f"{x:,.2f}"))
 ax.set_title(
     f"{stock_name} ({ticker}) — Last 12M Fitted + 3-Month Forecast  (OLS & Logistic)\n"
-    f"Hold-out {_dir_block}d swings right {ols_ho_dir:.0%} (50% = coin toss) · "
     f"Pairs: {len(pairs_used)}  ·  Features: {n_avail}  ·  "
     f"Orb: apply={orb_apply}°/sep={orb_sep}°",
     color=GOLD, fontsize=11, fontweight="bold",
@@ -1826,14 +1736,9 @@ st.dataframe(style_hist(hist_df), width="stretch")
 ols_hits = sum(1 for r in hist_rows if r["OLS ✓"] == "✓")
 log_hits = sum(1 for r in hist_rows if r["Logit ✓"] == "✓")
 n_h      = len(hist_rows)
-c1, c2, c3 = st.columns(3)
+c1, c2   = st.columns(2)
 c1.markdown(metric_html("OLS Hit Rate (last 100d)",   f"{ols_hits}/{n_h}", f"{ols_hits/n_h*100:.0f}% · in-sample"), unsafe_allow_html=True)
 c2.markdown(metric_html("Logit Hit Rate (last 100d)", f"{log_hits}/{n_h}", f"{log_hits/n_h*100:.0f}% · in-sample"), unsafe_allow_html=True)
-c3.markdown(metric_html(f"OLS Hold-out {_dir_block}d Swings", f"{ols_ho_dir:.0%}",
-                        f"{ols_ho_n} unseen blocks · ±{100/np.sqrt(max(ols_ho_n,1)):.0f} pts is noise"),
-            unsafe_allow_html=True)
-st.caption("In-sample hit rates use the model fitted on ALL data, so they flatter it. The hold-out "
-           "score refits on the first 85 % and checks the unseen last 15 %; 50 % = coin toss.")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
