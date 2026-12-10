@@ -22,6 +22,8 @@ Changes vs v1:
  11. Chart scaling matched on 21-day moves (not daily), soft cap on every line,
      fitted history restarting on the actual price every 21 trading days,
      ±1 typical-move band, and an honest hold-out direction score
+ 12. Optional technicals: EWMA(10) and EWMA(20) distance of the previous close,
+     with a side-by-side test (astro only / technicals only / astro + technicals)
 """
 
 import warnings
@@ -76,6 +78,8 @@ DEFAULT_RETRO = ["mercury", "venus", "mars", "jupiter", "saturn",
 
 # ── Feature timing (same convention as the stand-alone script / newsletter) ───
 EPH_HOUR_UT = 9.0   # hour (UT) at which each planet_degrees.csv row is computed
+
+EWMA_SPANS = (10, 20)   # technical indicators offered in the sidebar
 
 ASPECTS   = [0, 60, 90, 120, 180]
 ASP_NAMES = {0: "Conj" ,60: "Sext", 90: "Sqr", 120: "Trin", 180: "Opp"}
@@ -624,6 +628,19 @@ with st.sidebar:
             "predicted return."
         ),
     )
+    include_ewma = st.checkbox(
+        f"Include technicals: EWMA({EWMA_SPANS[0]}) and EWMA({EWMA_SPANS[1]})",
+        value=False,
+        help=(
+            "Adds two technical features: how far the PREVIOUS close is above or below "
+            f"its {EWMA_SPANS[0]}-day and {EWMA_SPANS[1]}-day exponentially weighted moving "
+            "average, as log(close / EWMA). Only information available before each "
+            "day's return is used (no look-ahead). A 'Do technicals help?' table then "
+            "compares astro only, technicals only and astro + technicals on the same "
+            "hold-out data. The forecast is chained day by day, with the EWMAs updated "
+            "from the predicted path."
+        ),
+    )
 
     use_degree_dummies = st.checkbox(
         "Use full 360° degree dummies for Sign Planets",
@@ -778,20 +795,30 @@ y_ret     = price_df["log_return"].values
 y_dir     = price_df["direction"].values
 close_all = price_df["Close"].values
 
-# When the AR(1) lag feature is enabled, every array needs to be trimmed by
-# one row (day 0 has no prior return to lag), done ONCE here so everything
-# downstream (feature building, fitting, plotting, CSV export) stays aligned
-# without special-casing later.
-if include_lag:
-    y_ret_lag_full = np.concatenate([[np.nan], y_ret[:-1]])
-    _valid = ~np.isnan(y_ret_lag_full)
-    y_ret_lag = y_ret_lag_full[_valid]
-    dates_all = dates_all[_valid]
-    y_ret     = y_ret[_valid]
-    y_dir     = y_dir[_valid]
-    close_all = close_all[_valid]
-else:
-    y_ret_lag = None
+_close_u, _y_u = close_all.copy(), y_ret.copy()   # untrimmed, for chained checks
+_ewm = {}
+# Technicals: EWMAs of the close. The feature for day t's return uses the close
+# and the EWMA of day t-1 (known before the return happens).
+ewma_last = {}
+if include_ewma:
+    _ewm = {n: pd.Series(close_all).ewm(span=n, adjust=False).mean().values for n in EWMA_SPANS}
+    ewma_gap_full = {n: np.concatenate([[np.nan], np.log(close_all[:-1] / _ewm[n][:-1])])
+                     for n in EWMA_SPANS}
+    ewma_last = {n: float(_ewm[n][-1]) for n in EWMA_SPANS}   # state for the forecast
+
+# When the AR(1) lag or the EWMA features are enabled, every array is trimmed by
+# one row (day 0 has no prior day), done ONCE here so everything downstream
+# (feature building, fitting, plotting, CSV export) stays aligned.
+y_ret_lag, ewma_gap = None, {}
+if include_lag or include_ewma:
+    if include_lag:
+        y_ret_lag = y_ret[:-1]
+    if include_ewma:
+        ewma_gap = {n: g[1:] for n, g in ewma_gap_full.items()}
+    dates_all = dates_all[1:]
+    y_ret     = y_ret[1:]
+    y_dir     = y_dir[1:]
+    close_all = close_all[1:]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -816,20 +843,26 @@ with st.spinner("Building feature matrix …"):
     # the forecast for this column is handled explicitly below via chaining,
     # not by build_forecast_features (which only knows how to compute
     # ephemeris-derived aspect/sign/degree features for future dates).
+    extra_names, extra_cols = [], []
     if include_lag:
-        X_raw = np.hstack([X_astro_raw, y_ret_lag.reshape(-1, 1)])
-    else:
-        X_raw = X_astro_raw
+        extra_names.append("lag_return");   extra_cols.append(y_ret_lag)
+    if include_ewma:
+        for n in EWMA_SPANS:
+            extra_names.append(f"ewma{n}_gap"); extra_cols.append(ewma_gap[n])
+    X_raw = (np.hstack([X_astro_raw, np.column_stack(extra_cols)]) if extra_cols
+             else X_astro_raw)
     X_con = np.hstack([np.ones((len(X_raw), 1)), X_raw])
-    col_names_ols = ["const"] + feature_cols + (["lag_return"] if include_lag else [])
+    col_names_ols = ["const"] + feature_cols + extra_names
 
 _dummy_label = "360° degree dummies" if use_degree_dummies else "12-sign dummies"
 st.markdown(
     f"<div class='metric-card'><span class='metric-label'>Features built</span><br>"
-    f"<span class='metric-value'>{n_avail}{' + 1 lag' if include_lag else ''}</span> "
+    f"<span class='metric-value'>{n_avail}{' + 1 lag' if include_lag else ''}"
+    f"{' + 2 EWMA' if include_ewma else ''}</span> "
     f"<span class='metric-sub'>"
     f"{n_asp_cols} aspect + {n_sign_cols} {_dummy_label} + {n_retro_cols} retro"
-    f"{' + 1 AR(1) lag-return feature' if include_lag else ''} · "
+    f"{' + 1 AR(1) lag-return feature' if include_lag else ''}"
+    f"{' + EWMA(' + str(EWMA_SPANS[0]) + ') & EWMA(' + str(EWMA_SPANS[1]) + ') gaps' if include_ewma else ''} · "
     f"{len(pairs_used)} planet pairs · "
     f"Apply {orb_apply}° / Sep {orb_sep}° · "
     f"Inner: {', '.join(inner_planets)} · "
@@ -860,14 +893,66 @@ with st.spinner("Fitting OLS + Logistic on full sample …"):
     _pred_te   = _ols_tr.predict(X_raw[_n_tr:])
     _dir_block = reanchor_days if reanchor_days > 0 else scale_horizon
     ols_ho_r   = float(np.corrcoef(_pred_te, y_ret[_n_tr:])[0, 1]) if np.std(_pred_te) > 0 else float("nan")
-    ols_ho_dir, ols_ho_n = holdout_direction(_pred_te, y_ret[_n_tr:],
-                                             float(_ols_tr.fittedvalues.mean()), max(_dir_block, 1))
 
     sc_full   = StandardScaler()
     X_sc_full = sc_full.fit_transform(X_raw)
     log_full  = make_logit()
     log_full.fit(X_sc_full, y_dir)
     y_fit_log_full = log_full.predict(X_sc_full)
+
+# ── Chained predictions (lag / EWMA features) ─────────────────────────────────
+# With price-based features, a one-step prediction for day t uses the ACTUAL
+# close of day t-1. Summed over a month that leaks the month's own price moves
+# into the "prediction" (technicals-only scored 92 % monthly swings on pure noise).
+# For anything multi-day (hold-out swings, fitted chart pieces) the model is
+# therefore run forward from the actual state at the start of each block, feeding
+# its own predictions back in — exactly how the forecast is made.
+_names_all = col_names_ols[1:]
+_all_idx   = list(range(len(_names_all)))
+
+
+def chained_preds(model, idx, t0, length):
+    rows = X_raw[t0:t0 + length][:, idx].copy()
+    nv   = [_names_all[i] for i in idx]
+    j_lag = nv.index("lag_return") if "lag_return" in nv else None
+    j_ew  = {n: nv.index(f"ewma{n}_gap") for n in EWMA_SPANS if f"ewma{n}_gap" in nv}
+    if j_lag is None and not j_ew:
+        return model.predict(rows)
+    lag, price = float(_y_u[t0]), float(_close_u[t0])        # state before trimmed row t0
+    ew = {n: float(_ewm[n][t0]) for n in j_ew}
+    out = np.empty(len(rows))
+    for k in range(len(rows)):
+        if j_lag is not None:
+            rows[k, j_lag] = lag
+        for n, j in j_ew.items():
+            rows[k, j] = np.log(price / ew[n])
+        pr = float(model.predict(rows[k:k + 1])[0]); out[k] = pr
+        lag = pr; price *= np.exp(pr)
+        ew = {n: (2.0 / (n + 1)) * price + (1 - 2.0 / (n + 1)) * ew[n] for n in ew}
+    return out
+
+
+def holdout_blocks(model, idx, base, blk):
+    """Hold-out swing share with blocks predicted from their start (chained)."""
+    y_te = y_ret[_n_tr:]; mu = y_te.mean(); hits = []
+    for s0 in range(0, len(y_te) - blk + 1, blk):
+        m = (chained_preds(model, idx, _n_tr + s0, blk) - base).sum()
+        a = (y_te[s0:s0 + blk] - mu).sum()
+        if abs(m) > 1e-12 and abs(a) > 1e-12:
+            hits.append(np.sign(m) == np.sign(a))
+    return (float(np.mean(hits)) if hits else float("nan")), len(hits)
+
+
+def chained_window_steps(model, first_row, n_steps, reanchor):
+    """Per-day model predictions for a chart window, restarted from the actual
+    state at the start of every fitted piece (one chain if reanchor = 0)."""
+    piece = reanchor if reanchor and reanchor > 0 else n_steps
+    return np.concatenate([chained_preds(model, _all_idx, first_row + s0, min(piece, n_steps - s0))
+                           for s0 in range(0, n_steps, piece)])
+
+
+ols_ho_dir, ols_ho_n = holdout_blocks(_ols_tr, _all_idx, float(_ols_tr.fittedvalues.mean()),
+                                      max(_dir_block, 1))
 
 # ── Full-history cumulative paths (rebased to first close) ────────────────────
 # Used unchanged in Plots 2, 3, 4 — only Plot 1 uses a rebased sub-window.
@@ -906,7 +991,7 @@ with st.spinner("Generating forecast …"):
     ols_params   = np.asarray(ols_full.params)
     mean_abs_ret = np.abs(y_ret).mean()
 
-    if not include_lag:
+    if not (include_lag or include_ewma):
         # Original vectorized path -- unchanged.
         X_fut_con    = np.hstack([np.ones((n_fut, 1)), X_fut])
         y_fore_ols_r = X_fut_con @ ols_params
@@ -915,28 +1000,40 @@ with st.spinner("Generating forecast …"):
         X_fut_sc   = sc_full.transform(X_fut)
         y_fore_log = log_full.predict(X_fut_sc)
     else:
-        # Chained (iterative) forecast: each day's lag-return input is the
-        # PREVIOUS day's prediction, so days must be predicted in order,
-        # one at a time, rather than in one matrix multiply. Day 1's lag
-        # input is the last actually observed return.
+        # Chained (iterative) forecast: the lag input is the PREVIOUS day's
+        # prediction, and the EWMAs are updated from the predicted price path,
+        # so days are predicted in order, one at a time. Day 1 uses the last
+        # actual return, close and EWMAs.
+        def _extras(lag, price, ew):
+            out = []
+            if include_lag:
+                out.append(lag)
+            if include_ewma:
+                out += [np.log(price / ew[n]) for n in EWMA_SPANS]
+            return out
+
+        def _step_ewma(ew, price):
+            return {n: (2.0 / (n + 1)) * price + (1 - 2.0 / (n + 1)) * ew[n] for n in ew}
+
         y_fore_ols_r = np.zeros(n_fut)
         y_fore_log   = np.zeros(n_fut, dtype=int)
 
-        current_lag_ols = y_ret[-1]
+        lag, price, ew = y_ret[-1], float(last_actual), dict(ewma_last)
         for k in range(n_fut):
-            x_row = np.concatenate([[1.0], X_fut[k], [current_lag_ols]])
+            x_row  = np.concatenate([[1.0], X_fut[k], _extras(lag, price, ew)])
             pred_r = float(ols_params @ x_row)
             y_fore_ols_r[k] = pred_r
-            current_lag_ols = pred_r
+            lag = pred_r; price *= np.exp(pred_r); ew = _step_ewma(ew, price)
         fore_ols_cum = last_actual * np.exp(np.cumsum(y_fore_ols_r))
 
-        current_lag_log = y_ret[-1]
+        lag, price, ew = y_ret[-1], float(last_actual), dict(ewma_last)
         for k in range(n_fut):
-            x_row    = np.concatenate([X_fut[k], [current_lag_log]])
+            x_row    = np.concatenate([X_fut[k], _extras(lag, price, ew)])
             x_row_sc = sc_full.transform(x_row.reshape(1, -1))
             pred_dir = int(log_full.predict(x_row_sc)[0])
             y_fore_log[k] = pred_dir
-            current_lag_log = pred_dir * mean_abs_ret  # proxy return magnitude, for chaining only
+            lag = pred_dir * mean_abs_ret  # proxy return magnitude, for chaining only
+            price *= np.exp(lag); ew = _step_ewma(ew, price)
 
     fore_log_cum   = np.cumsum(y_fore_log)
     fore_log_price = last_actual * np.exp(np.cumsum(y_fore_log * mean_abs_ret))
@@ -954,6 +1051,13 @@ if include_lag:
         f"day's prediction (slower than the no-lag path, especially for long "
         f"forecast horizons)."
     )
+if include_ewma:
+    _txt = " · ".join(
+        f"EWMA({n}) gap {float(ols_full.params[col_names_ols.index(f'ewma{n}_gap')]):+.4f} "
+        f"(p={float(ols_full.pvalues[col_names_ols.index(f'ewma{n}_gap')]):.4f})"
+        for n in EWMA_SPANS)
+    st.caption(f"ℹ️ OLS technical coefficients: {_txt}. Positive = momentum (above the "
+               f"average → higher next return); negative = mean reversion.")
 
 
 
@@ -988,6 +1092,100 @@ c3.markdown(metric_html("Logit Accuracy",    f"{log_is_acc:.4f}",       f"BalAcc
 c4.markdown(metric_html("OLS Forecast End",  f"{fore_ols_cum[-1]:,.4f}", f"{chg_pct:+.2f}% vs last"),            unsafe_allow_html=True)
 c5.markdown(metric_html("Up Days (Logit)",   f"{n_up}",                  f"{n_up/n_fut*100:.1f}% of {n_fut}d"),  unsafe_allow_html=True)
 c6.markdown(metric_html("Down Days (Logit)", f"{n_down}",                f"{n_down/n_fut*100:.1f}% of {n_fut}d"),unsafe_allow_html=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  DO TECHNICALS HELP?  (only when the EWMA option is on)
+#  Same data, same 85 % / 15 % split, three feature sets side by side.
+# ══════════════════════════════════════════════════════════════════════════════
+if include_ewma:
+    from scipy import stats as _stats
+    st.markdown("---")
+    st.markdown("<h2>🧪 Do Technicals Help?</h2>", unsafe_allow_html=True)
+
+    _names    = _names_all
+    _tech_idx = [_names.index(f"ewma{n}_gap") for n in EWMA_SPANS]
+    _lag_idx  = [_names.index("lag_return")] if include_lag else []
+    _astro    = list(range(len(feature_cols)))
+    _variants = [("Astro only",          _astro + _lag_idx),
+                 ("Technicals only",     _tech_idx + _lag_idx),
+                 ("Astro + technicals",  list(range(len(_names))))]
+    _y_te, _d_te = y_ret[_n_tr:], y_dir[_n_tr:]
+    _blk = max(_dir_block, 1)
+
+    with st.spinner("Comparing astro / technicals / both on the same hold-out data …"):
+        _rows, _fits = [], {}
+        for _lab, _idx in _variants:
+            _Xv = X_raw[:, _idx]; _nv = [_names[i] for i in _idx]
+            _full = SafeOLS(y_ret, _Xv, _nv)
+            _tr   = SafeOLS(y_ret[:_n_tr], _Xv[:_n_tr], _nv)
+            _pr   = _tr.predict(_Xv[_n_tr:])
+            _r2in = r2_score(y_ret, _full.fittedvalues)
+            _k    = float(_full.res.df_model)
+            _n    = len(y_ret)
+            _adj  = 1 - (1 - _r2in) * (_n - 1) / max(_n - _k - 1, 1)
+            _hor  = float(np.corrcoef(_pr, _y_te)[0, 1]) if np.std(_pr) > 0 else float("nan")
+            _hdir, _hn = holdout_blocks(_tr, _idx, float(_tr.fittedvalues.mean()), _blk)
+            _sc = StandardScaler().fit(_Xv[:_n_tr])
+            _lg = make_logit().fit(_sc.transform(_Xv[:_n_tr]), y_dir[:_n_tr])
+            _lb = balanced_accuracy_score(_d_te, _lg.predict(_sc.transform(_Xv[_n_tr:])))
+            _fits[_lab] = _full
+            _rows.append({
+                "Model":                   _lab,
+                "Features":                len(_idx),
+                "In-sample R²":            _r2in,
+                "Adj. R²":                 _adj,
+                "Hold-out R²":             r2_score(_y_te, _pr),
+                "Hold-out r":              _hor,
+                f"Hold-out {_blk}d swings": _hdir,
+                "Logit hold-out BalAcc":   _lb,
+            })
+        _cmp = pd.DataFrame(_rows)
+
+        # Joint F-test: do the two EWMA terms add anything to the astro model (in-sample)?
+        _u, _r = _fits["Astro + technicals"].res, _fits["Astro only"].res
+        _q     = len(EWMA_SPANS)
+        _F     = ((_r.ssr - _u.ssr) / _q) / (_u.ssr / _u.df_resid)
+        _pF    = float(_stats.f.sf(_F, _q, _u.df_resid))
+
+    st.dataframe(
+        _cmp.style.format({
+            "In-sample R²": "{:.4f}", "Adj. R²": "{:+.4f}", "Hold-out R²": "{:+.4f}",
+            "Hold-out r": "{:+.4f}", f"Hold-out {_blk}d swings": "{:.0%}",
+            "Logit hold-out BalAcc": "{:.3f}",
+        }),
+        width="stretch", hide_index=True,
+    )
+    _n_te   = len(_y_te)
+    _r_band = 2 / np.sqrt(_n_te)
+    _sw_band = 1 / np.sqrt(max(_hn, 1))
+    _d_r    = _rows[2]["Hold-out r"] - _rows[0]["Hold-out r"]
+    _d_ba   = _rows[2]["Logit hold-out BalAcc"] - _rows[0]["Logit hold-out BalAcc"]
+    _tech_r = _rows[1]["Hold-out r"]
+    if _tech_r > _r_band and _d_r > 0:
+        _verdict = (f"✅ Technicals add real hold-out skill: on their own they reach r = {_tech_r:+.3f} "
+                    f"(noise ±{_r_band:.3f}), and adding them to astro raises hold-out r by {_d_r:+.3f}.")
+    elif _d_r > 0 and _d_ba >= 0:
+        _verdict = "➖ Technicals improve the hold-out fit a little, but not beyond noise."
+    elif _d_r < 0 and _d_ba < 0:
+        _verdict = "❌ Adding technicals makes the hold-out fit worse."
+    else:
+        _verdict = "➖ No real difference on the hold-out data."
+    st.markdown(
+        f"<div class='forecast-box'><b>{_verdict}</b><br>"
+        f"<span class='metric-sub'>Hold-out r: astro + technicals {_rows[2]['Hold-out r']:+.4f} vs "
+        f"astro only {_rows[0]['Hold-out r']:+.4f} (difference {_d_r:+.4f}); technicals alone "
+        f"{_tech_r:+.4f}. A single r within ±{_r_band:.3f} is noise for {_n_te} hold-out days. "
+        f"Logit balanced accuracy change "
+        f"{_d_ba:+.3f}. Joint F-test of the two EWMA terms in the full-sample OLS: "
+        f"F = {_F:.2f}, p = {_pF:.4f} (in-sample).</span></div>",
+        unsafe_allow_html=True,
+    )
+    st.caption("How to read: in-sample R² always rises when features are added, so judge by the "
+               "hold-out columns (model fitted on the first 85 %, tested on the unseen last 15 %). "
+               f"Hold-out R² is usually ≤ 0 for daily returns; hold-out r and the {_blk}-day swing "
+               f"share (50 % = coin toss, ±{100*_sw_band:.0f} pts is noise) are the fairer measures. "
+               "Every chart and table below uses the model with the boxes you ticked.")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1055,7 +1253,8 @@ n_ly             = len(actual_ly)
 
 # OLS fitted: model swings around its own average × the shared scale, drawn in
 # pieces that restart on the actual price every `reanchor_days` trading days.
-ols_steps_ly = (y_fit_ols_full[window_start_pos:][1:] - ols_sc["base"]) * ols_vol_scale
+ols_steps_ly = (chained_window_steps(ols_full, window_start_pos + 1, n_ly - 1, reanchor_days)
+                - ols_sc["base"]) * ols_vol_scale
 ols_fit_ly   = fitted_pieces(ols_steps_ly, actual_ly, reanchor_days, max_move_sigma, sigma_daily)
 
 # Logistic: signed |actual return| steps (in-sample), same restarts
@@ -1161,7 +1360,8 @@ actual_6m     = close_all[mask_6m]
 
 # Same construction as Chart 1's fitted line, on this 6-month window.
 window_start_pos_6m = int(np.where(mask_6m)[0][0])
-ols_steps_6m        = (y_fit_ols_full[window_start_pos_6m:][1:] - ols_sc["base"]) * ols_vol_scale
+ols_steps_6m        = (chained_window_steps(ols_full, window_start_pos_6m + 1, len(actual_6m) - 1,
+                                             reanchor_days) - ols_sc["base"]) * ols_vol_scale
 ols_fit_6m          = fitted_pieces(ols_steps_6m, actual_6m, reanchor_days, max_move_sigma, sigma_daily)
 
 peak_idx, trough_idx = [], []
